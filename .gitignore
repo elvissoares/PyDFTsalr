@@ -1,0 +1,5 @@
+!.gitignore
+*.egg
+*.egg-info
+dist
+build
