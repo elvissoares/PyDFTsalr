@@ -227,8 +227,120 @@ class dft3d():
         self.muexc = self.muhs + self.muatt
         self.mu = self.muid + self.muexc
 
+    # Anderson acceleration of the fixed point  ln rho = c1[rho] + beta*mu - beta*Vext
+    # H. F. Walker and P. Ni, SIAM J. Numer. Anal. 49, 1715 (2011), https://doi.org/10.1137/10078356X
+    # The iterate ln(rho) and the least-squares problem are kept in float64: in float32 the small
+    # steps near convergence are lost below the resolution of ln(rho).
+    # Without a good initial profile it may converge to the homogeneous fluid (it looks for a zero of
+    # the residual, not for a minimum of Omega); use it from a converged/nearby profile or after an
+    # ABC-FIRE warm-up (warm_start=False in Calculate_Equilibrium).
+    def _Anderson(self,atol,rtol,max_iter,m=5,mix=0.02,Nbulk=None,max_step=0.3,Nstall=200,logoutput=False):
+
+        dV = float(self.dV)
+
+        def evaluate(x):
+            if Nbulk is not None: # canonical: impose N and use the rho-weighted Lagrange multiplier
+                x = x + (np.log(Nbulk) - torch.log(torch.exp(x).sum()*dV))
+            self.rho[:] = torch.exp(x).to(self.rho.dtype)
+            self.Update_System()
+            if Nbulk is not None:
+                N = self.rho.sum()*self.dV
+                self.mu = torch.sum(self.kT*(x.to(self.rho.dtype)-self.c1)*self.rho)*self.dV/N
+                self.Calculate_Omega() # Omega = F - mu*N with the updated Lagrange multiplier
+            f = (self.c1 + self.beta*self.mu - self.beta*self.Vext).double() - x
+            sk = atol+rtol*torch.abs(self.rho)
+            err = (torch.norm(self.rho*f/sk)/np.sqrt(self.Ngridtot)).item()
+            return x, f, err
+
+        x, f, err = evaluate(torch.log(self.rho+1.0e-30).double())
+        dX, dF = [], []
+        best_err, best_x, best_fnorm = err, x.clone(), torch.norm(f).item()
+        stall = 0
+        it = 0
+        if logoutput: print('Anderson:',it,self.Omega.item(),err)
+
+        while err >= 1.0 and it < max_iter:
+            step = mix*f
+            k = len(dF)
+            if k > 0:
+                A = torch.empty((k,k),dtype=torch.float64,device=x.device)
+                b = torch.empty(k,dtype=torch.float64,device=x.device)
+                for i in range(k):
+                    b[i] = torch.sum(dF[i]*f)
+                    for j in range(i,k):
+                        A[i,j] = torch.sum(dF[i]*dF[j])
+                        A[j,i] = A[i,j]
+                A += 1e-10*torch.trace(A)*torch.eye(k,dtype=torch.float64,device=x.device)
+                gamma = torch.linalg.solve(A,b)
+                for i in range(k):
+                    step -= gamma[i]*(dX[i]+mix*dF[i])
+            smax = step.abs().max().item()
+            if smax > max_step: step *= max_step/smax
+
+            x_new, f_new, err_new = evaluate(x+step)
+            it += 1
+            if not np.isfinite(err_new):
+                print('DFT::Anderson: NaN found; returning the best profile (error = %g).' % best_err)
+                break
+            dX.append(x_new-x); dF.append(f_new-f)
+            if len(dX) > m:
+                dX.pop(0); dF.pop(0)
+            x, f, err = x_new, f_new, err_new
+
+            fnorm = torch.norm(f).item()
+            if fnorm > 10*best_fnorm: # residual grew: restart the history
+                dX.clear(); dF.clear()
+            best_fnorm = min(best_fnorm,fnorm)
+            if err < best_err*(1-1e-3):
+                best_err, stall = err, 0
+                best_x.copy_(x)
+            else:
+                stall += 1
+                if stall > Nstall:
+                    print('DFT::Anderson: no progress in %d iterations; returning the best profile (error = %g).' % (Nstall,best_err))
+                    break
+            if logoutput: print('Anderson:',it,self.Omega.item(),err)
+
+        if not (err < 1.0) and not (err <= best_err):
+            x, f, err = evaluate(best_x)
+        del dX, dF
+        return it, err
+
+    def _Equilibrium_Anderson(self,canonical,alpha0,dt,atol,rtol,max_iter,m,mix,warm_start,Nstall,logoutput):
+        starttime = timeit.default_timer()
+        n0 = 0
+        if not warm_start: # ABC-FIRE until the error is 100 times the target, then Anderson
+            if canonical:
+                self.Calculate_Canonical_Equilibrium(alpha0=alpha0,dt=dt,atol=100*atol,rtol=100*rtol,max_iter=max_iter,method='abc-fire',Nstall=Nstall)
+            else:
+                self.Calculate_Equilibrium(alpha0=alpha0,dt=dt,atol=100*atol,rtol=100*rtol,max_iter=max_iter,method='abc-fire',Nstall=Nstall)
+            n0 = self.Niter
+        Nbulk = self.rhob*self.Vol if canonical else None
+        niter, error = self._Anderson(atol,rtol,max_iter,m=m,mix=mix,Nbulk=Nbulk,logoutput=logoutput)
+        self.Niter = n0 + niter
+        self.Nabs = self.rho.sum()*self.dV
+        torch.cuda.empty_cache()
+        if logoutput:
+            print("Time to achieve equilibrium:", timeit.default_timer() - starttime, 'sec')
+            print('Number of iterations (ABC-FIRE + Anderson):', n0, '+', niter)
+            print('error:', error)
+            print('---- Equilibrium quantities ----')
+            print('Omega/Vol =',self.Omega.cpu().numpy()/self.Vol)
+            print('mu =',self.mu)
+            print('Nabs =',self.Nabs.cpu().numpy())
+            print('rhomean =',self.rho.mean().cpu().numpy())
+            print('================================')
+
     # Calculate Equilibrium using the optmization algorithms
-    def Calculate_Equilibrium(self,alpha0=0.25,dt=0.1,atol=1e-6,rtol=1e-4,max_iter=9999,method='abc-fire',logoutput=False):
+    # method: 'abc-fire' (default), 'picard' or 'anderson'
+    #   anderson: m = history size, mix = Picard mixing (stable for mix <~ 2/max(1-rho*c2), ~0.02 here),
+    #             warm_start=True skips the ABC-FIRE warm-up (use it when rho is already close to the solution)
+    # Nstall: ABC-FIRE stops (and returns the best profile) when the error does not decrease for Nstall
+    #         iterations, e.g. when the tolerance is below the float32 noise floor (rms(rho*F) ~ 1e-7).
+    def Calculate_Equilibrium(self,alpha0=0.25,dt=0.1,atol=1e-6,rtol=1e-5,max_iter=9999,method='abc-fire',logoutput=False,m=5,mix=0.02,warm_start=False,Nstall=1000):
+
+        if method == 'anderson':
+            return self._Equilibrium_Anderson(False,alpha0,dt,atol,rtol,max_iter,m,mix,warm_start,Nstall,logoutput)
 
         starttime = timeit.default_timer()
 
@@ -253,7 +365,7 @@ class dft3d():
             
             for i in range(max_iter):                
                 lnrho[:] += alpha*F
-                self.rho[:] = torch.exp(lnrho).cpu()
+                self.rho[:] = torch.exp(lnrho)
                 self.Update_System()
                 F[:] = -(lnrho - self.c1 - self.beta*self.mu + self.beta*self.Vext)
                 
@@ -276,6 +388,19 @@ class dft3d():
             fa = 0.99
             V = torch.zeros((self.Ngrid[0],self.Ngrid[1],self.Ngrid[2]),dtype=torch.float32, device=device)
             i = 0 
+            self.Niter = 0
+
+            # best profile found so far (returned if the iteration stalls or produces NaN)
+            best_error = error.item()
+            best_lnrho = lnrho.clone()
+            stall = 0
+            def restore_best():
+                lnrho[:] = best_lnrho
+                self.rho[:] = torch.exp(lnrho)
+                self.Update_System()
+                F[:] = -(lnrho - self.c1 - self.beta*self.mu + self.beta*self.Vext)
+                sk[:] = atol+rtol*torch.abs(self.rho)
+                return torch.norm(self.rho*F/sk)/np.sqrt(self.Ngridtot)
 
             while i < max_iter:
 
@@ -294,13 +419,13 @@ class dft3d():
                         alpha = alpha0
                     lnrho[:] -= V*0.5*dt
                     V[:] = 0.0
-                    self.rho[:] = torch.exp(lnrho).cpu()
+                    self.rho[:] = torch.exp(lnrho)
                     self.Update_System()
 
                 V[:] += F*0.5*dt
                 V[:] = (1/(1-(1-alpha)**Npos))*((1-alpha)*V + alpha*F*torch.norm(V)/torch.norm(F))
                 lnrho[:] += dt*V
-                self.rho[:] = torch.exp(lnrho).cpu()
+                self.rho[:] = torch.exp(lnrho)
                 self.Update_System()
                 F[:] = -(lnrho - self.c1 - self.beta*self.mu + self.beta*self.Vext)
                 V[:] += F*0.5*dt
@@ -312,11 +437,21 @@ class dft3d():
 
                 if logoutput: print(self.Niter,self.Omega.cpu().numpy(),error.cpu().numpy(),'|',alpha,dt)
                 if error < 1.0 and self.Niter> Ndelay: break
-                if torch.isnan(error):
-                    print('DFT::ABC-FIRE: The system is out fo equilibrium!')
+                if not torch.isfinite(error):
+                    print('DFT::ABC-FIRE: NaN found; returning the best profile (error = %g).' % best_error)
+                    error = restore_best()
                     break
+                if error.item() < best_error*(1-1e-3):
+                    best_error, stall = error.item(), 0
+                    best_lnrho[:] = lnrho
+                else:
+                    stall += 1
+                    if stall > Nstall:
+                        print('DFT::ABC-FIRE: no progress in %d iterations; returning the best profile (error = %g). The tolerance may be below the float32 noise floor.' % (Nstall,best_error))
+                        error = restore_best()
+                        break
                 
-            del V
+            del V, best_lnrho
 
         del F  
         torch.cuda.empty_cache()
@@ -338,20 +473,36 @@ class dft3d():
             print('rhomean =',self.rho.mean().cpu().numpy())
             print('================================')
 
-    # Calculate Equilibrium using the optmization algorithms
-    def Calculate_Canonical_Equilibrium(self,alpha0=0.25,dt=0.1,atol=1e-6,rtol=1e-4,max_iter=9999,method='abc-fire',logoutput=False):
+    # Calculate Equilibrium using the optmization algorithms (fixed number of particles N = rhob*Vol)
+    # method: 'abc-fire' (default) or 'anderson' (same options as Calculate_Equilibrium)
+    def Calculate_Canonical_Equilibrium(self,alpha0=0.25,dt=0.1,atol=1e-6,rtol=1e-5,max_iter=9999,method='abc-fire',logoutput=False,m=5,mix=0.02,warm_start=False,Nstall=1000):
+
+        if method == 'anderson':
+            return self._Equilibrium_Anderson(True,alpha0,dt,atol,rtol,max_iter,m,mix,warm_start,Nstall,logoutput)
 
         starttime = timeit.default_timer()
 
         alpha = alpha0
 
-        Nabs = self.rho.sum()*self.dV
         Nbulk = self.rhob*self.Vol
 
         lnrho = torch.zeros((self.Ngrid[0],self.Ngrid[1],self.Ngrid[2]),dtype=torch.float32, device=device)
         lnrho[:] = torch.log(self.rho+1.0e-30) # to avoid log(0)
+
+        # The number of particles is imposed by renormalizing rho after every update.
+        # The Lagrange multiplier mu is then the rho-weighted average of kT*(ln rho - c1),
+        # which makes the update direction F orthogonal to dN (sum(rho*F) = 0).
+        # (Dividing by Nbulk with N != Nbulk gives dN/dt ~ beta*mu*(N-Nbulk), which
+        # diverges for mu > 0.)
+        def conserve_N():
+            lnrho[:] += np.log(Nbulk) - torch.log(torch.exp(lnrho).sum()*self.dV)
+            self.rho[:] = torch.exp(lnrho)
+
+        conserve_N()
+        Nabs = self.rho.sum()*self.dV
         self.Update_System()
-        self.mu = torch.sum(self.kT*(lnrho-self.c1)*self.rho)*self.dV/Nbulk
+        self.mu = torch.sum(self.kT*(lnrho-self.c1)*self.rho)*self.dV/Nabs
+        self.Calculate_Omega() # Omega = F - mu*N with the updated Lagrange multiplier
 
         F = torch.zeros((self.Ngrid[0],self.Ngrid[1],self.Ngrid[2]),dtype=torch.float32, device=device)
         sk = torch.empty_like(F)
@@ -374,6 +525,22 @@ class dft3d():
             fa = 0.99
             V = torch.zeros((self.Ngrid[0],self.Ngrid[1],self.Ngrid[2]),dtype=torch.float32, device=device)
             i = 0 
+            self.Niter = 0
+
+            # best profile found so far (returned if the iteration stalls or produces NaN)
+            best_error = error.item()
+            best_lnrho = lnrho.clone()
+            stall = 0
+            def restore_best():
+                lnrho[:] = best_lnrho
+                conserve_N()
+                self.Update_System()
+                N = self.rho.sum()*self.dV
+                self.mu = torch.sum(self.kT*(lnrho-self.c1)*self.rho)*self.dV/N
+                self.Calculate_Omega() # Omega = F - mu*N with the updated Lagrange multiplier
+                F[:] = -(lnrho - self.c1 - self.beta*self.mu + self.beta*self.Vext)
+                sk[:] = atol+rtol*torch.abs(self.rho)
+                return torch.norm(self.rho*F/sk)/np.sqrt(self.Ngridtot)
 
             while i < max_iter:
 
@@ -394,15 +561,17 @@ class dft3d():
                         alpha = alpha0
                     lnrho[:] -= V*0.5*dt
                     V[:] = 0.0
-                    self.rho[:] = torch.exp(lnrho).cpu()
+                    conserve_N()
                     self.Update_System()
 
                 V[:] += F*0.5*dt
                 V[:] = (1/(1-(1-alpha)**Npos))*((1-alpha)*V + alpha*F*torch.norm(V)/torch.norm(F))
                 lnrho[:] += dt*V
-                self.rho[:] = torch.exp(lnrho).cpu()
+                conserve_N()
                 self.Update_System()
-                self.mu =  torch.sum(self.kT*(lnrho-self.c1)*self.rho)*self.dV/Nbulk
+                Nabs = self.rho.sum()*self.dV
+                self.mu =  torch.sum(self.kT*(lnrho-self.c1)*self.rho)*self.dV/Nabs
+                self.Calculate_Omega() # Omega = F - mu*N with the updated Lagrange multiplier
                 F[:] = -(lnrho - self.c1 - self.beta*self.mu + self.beta*self.Vext)
                 V[:] += F*0.5*dt
 
@@ -413,14 +582,27 @@ class dft3d():
                 
                 if logoutput: print(self.Niter,self.F.cpu().numpy(),Nabs.cpu().numpy()/self.Vol,self.mu.cpu().numpy(),'|',error.cpu().numpy(),alpha,dt)
                 if error < 1.0 and self.Niter> Ndelay: break
-                if torch.isnan(error):
-                    print('DFT::ABC-FIRE: The system is out fo equilibrium!')
+                if not torch.isfinite(error):
+                    print('DFT::ABC-FIRE: NaN found; returning the best profile (error = %g).' % best_error)
+                    error = restore_best()
                     break
+                if error.item() < best_error*(1-1e-3):
+                    best_error, stall = error.item(), 0
+                    best_lnrho[:] = lnrho
+                else:
+                    stall += 1
+                    if stall > Nstall:
+                        print('DFT::ABC-FIRE: no progress in %d iterations; returning the best profile (error = %g). The tolerance may be below the float32 noise floor.' % (Nstall,best_error))
+                        error = restore_best()
+                        break
                 
-            del V
+            del V, best_lnrho
 
         del F  
         torch.cuda.empty_cache()
+
+        Nabs = self.rho.sum()*self.dV
+        self.Nabs = Nabs
 
         if logoutput:
             print("Time to achieve equilibrium:", timeit.default_timer() - starttime, 'sec')
