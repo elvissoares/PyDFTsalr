@@ -1,100 +1,107 @@
 # PyDFTsalr
-An python library for calculations using the classical Density Functional Theory (cDFT) for SALR (Short-Range Attraction and Long-Range Repulsion) fluids in 3D geometries.
 
-## Dependencies
+[![PyPI](https://img.shields.io/pypi/v/pydftsalr)](https://pypi.org/project/pydftsalr/)
+[![Documentation](https://readthedocs.org/projects/pydftsalr/badge/?version=latest)](https://pydftsalr.readthedocs.io/en/latest/)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
-* [NumPy](https://numpy.org) is the fundamental package for scientific computing with Python.
-* [PyTorch](https://pytorch.org/) is a high-level library for machine learning, with multidimensional tensors that can also be operated on a CUDA-capable NVIDIA GPU. 
-<!-- * [Matplotlib](https://matplotlib.org/stable/index.html) is a comprehensive library for creating static, animated, and interactive visualizations in Python.
-* *Optional*: [SciencePlots](https://github.com/garrettj403/SciencePlots) is a Matplotlib styles for scientific figures -->
+A Python library for classical density functional theory (cDFT) of fluids with short-range
+attraction and long-range repulsion (SALR) in three-dimensional periodic cells. It computes
+equilibrium microphases (cluster crystals, cylinders, gyroid, lamellae and their inverted
+counterparts), their thermodynamics, their stress tensor and their elastic constants.
+Computations use PyTorch and FFTs, on CPU or on a CUDA GPU.
+
+## Features
+
+- **Functional:** fundamental measure theory (White Bear mark I, tensor form n₂³(1−ξ)³) for the
+  hard-sphere core, plus a mean-field sum of Yukawa terms for attraction and repulsion
+  (e.g. the hard-core two-Yukawa, HCTYK, model).
+- **Ensembles:** grand canonical (fixed μ) and canonical (fixed N, with μ returned as the
+  Lagrange multiplier).
+- **Solvers:** ABC-FIRE, Anderson acceleration (float64 history, warm start for continuation),
+  and Picard. Stalled or NaN iterations return the best profile.
+- **Cells:** orthorhombic or triclinic periodic cells.
+- **Stress tensor** σ = (1/V)(∂Ω/∂H)ᵀH by a Hellmann–Feynman identity and automatic
+  differentiation. Applications:
+  - relaxation of the unit cell (σ_ii = Ω/V);
+  - full elastic tensors at fixed μ and at fixed N.
+- **Structures:** unit cells and initial modulations for LAM, HEX, IA3D, SC, BCC, FCC, HCP and the
+  Frank–Kasper phases A15, σ, C14, C15.
+- **Bulk correlations:** direct correlation functions and S(k) for linear stability (the λ line).
+- **Dynamics:** DDFT with a pseudo-spectral exponential integrator.
 
 ## Installation
 
-### Option 1: Using `setup.py`
+Requirements: Python ≥ 3.9, [NumPy](https://numpy.org), [SciPy](https://scipy.org) and
+[PyTorch](https://pytorch.org). For GPU runs, install the CUDA build of PyTorch first
+(see https://pytorch.org/get-started/locally/).
 
-Clone `PyDFTsalr` repository if you haven't done it yet.
+```Shell
+pip install pydftsalr
+```
+
+Development version:
 
 ```Shell
 git clone https://github.com/elvissoares/PyDFTsalr
-```
-
-Go to `PyDFTsalr`'s root folder, there you will find `setup.py` file, and run the command below:
-
-```Shell
+cd PyDFTsalr
 pip install -e .
 ```
 
-The command `-e` permits to edit the local source code and add these changes to the pydftlj library.
+## Quick start
 
-### Option 2: Using pip to install directly from the GitHub repo
+```python
+import numpy as np
+from pydftsalr.dft3d import dft3d
+from pydftsalr.stress import stress_tensor
 
-You can run
+grid = (16, 16, 16)
+d = dft3d(grid)
+d.Set_FluidProperties([-1.0, 7/19], [1.0, 0.5], sigma=1.0)   # HCTYK: K (units of eps), Z (1/sigma)
+d.Set_Geometry([10.0, 10.0, 10.0])
+d.Set_Temperature(0.9)                       # kT = k_B T / eps
+d.Set_BulkDensity(0.2)                       # sets d.rhob and d.mu
+d.Set_External_Potential(np.zeros(grid))     # always call it (creates the mask)
+d.Set_InitialCondition()
+d.Calculate_Equilibrium()
 
-```Shell
-pip install git+https://github.com/elvissoares/PyDFTsalr
+print('P =', -d.Omega.item() / d.Vol)
+sigma, Omega = stress_tensor(d.rho, d.H, d.sigma, d.Kyk, d.Zyk, d.kT, float(d.mu))
+print(sigma)                                 # = -P * identity for a fluid
 ```
 
-and then you will be able to access the pydftlj library.
+For a microphase, assign the chemical potential directly (`d.mu = beta_mu * kT`, in energy
+units) and write a positive periodic initial profile into `d.rho`. See the
+[user guide](https://pydftsalr.readthedocs.io/en/latest/user-guide/) and the [examples](https://github.com/elvissoares/PyDFTsalr/tree/main/examples).
 
-## cDFT basics
+## Documentation
 
-The cDFT is the extension of the equation of state to treat inhomogeneous fluids. For a fluid with temperature T, total volume V, and chemical potential $\mu$ specified, the grand potential, $\Omega$, is written as
+- [Overview, units and conventions](https://pydftsalr.readthedocs.io/en/latest/)
+- [Theory](https://pydftsalr.readthedocs.io/en/latest/theory/): functional, λ line, stress tensor, elasticity at fixed μ and fixed N
+- [User guide](https://pydftsalr.readthedocs.io/en/latest/user-guide/): fluid, microphases, canonical ensemble, stress, cell relaxation, elastic constants, DDFT
+- [Numerics](https://pydftsalr.readthedocs.io/en/latest/numerics/): solvers, tolerances and the float32 noise floor, grids, memory, pitfalls
+- [API reference](https://pydftsalr.readthedocs.io/en/latest/api/)
 
-$$\Omega[\rho(\boldsymbol{r})] = F[\rho (\boldsymbol{r})] +  \int_{V} [ V^{(\text{ext})}(\boldsymbol{r}) - \mu ]\rho(\boldsymbol{r}) d\boldsymbol{r}$$
+## Examples
 
-where $F[\rho (\boldsymbol{r})] $ is the free-energy functional, $V^{(\text{ext})} $ is the external potential, and $\mu $ is the chemical potential. The free-energy functional  can be written as a sum $ F = F^\text{id} + F^\text{exc} $, where $F^\text{id} $ is the ideal gas contribution and $F^\text{exc}$ is the excess contribution.
+| Script | Content |
+|---|---|
+| [`examples/01_lambda_line.ipynb`](https://github.com/elvissoares/PyDFTsalr/blob/main/examples/01_lambda_line.ipynb) | λ line and k_c of the HCTYK fluid |
+| [`examples/02_lamellar_grand_canonical.ipynb`](https://github.com/elvissoares/PyDFTsalr/blob/main/examples/02_lamellar_grand_canonical.ipynb) | Lamellar phase at fixed μ, stress, period relaxation |
+| [`examples/03_lamellar_elastic_constants.ipynb`](https://github.com/elvissoares/PyDFTsalr/blob/main/examples/03_lamellar_elastic_constants.ipynb) | C33 of the lamellar phase at fixed μ and at fixed N |
 
-The ideal-gas contribution $F^\text{id} $ is given by the exact expression
+## Notes on precision
 
-$$ F^{\text{id}}[\rho (\boldsymbol{r})] = k_B T\int_{V} \rho(\boldsymbol{r})[\ln(\rho (\boldsymbol{r})\Lambda^3)-1] d\boldsymbol{r}$$
+Grid arrays are float32. The residual has a noise floor of rms(ρF) ≈ 10⁻⁷, so tolerances below
+the defaults (`atol=1e-6`, `rtol=1e-5`) do not converge. The discretization error of Ω/V
+decreases as Δ². It can exceed free-energy differences between competing microphases, so
+extrapolate to Δ → 0 when locating phase boundaries. See [Numerics](https://pydftsalr.readthedocs.io/en/latest/numerics/).
 
-where $k_B $ is the Boltzmann constant, and $\Lambda $ is the well-known thermal de Broglie wavelength.
+## License
 
-The excess Helmholtz free-energy, $F^{\text{exc} }$, is the free-energy functional due to particle-particle interactions and can be splitted in the form
+GNU General Public License v3.0 (see [LICENSE](https://github.com/elvissoares/PyDFTsalr/blob/main/LICENSE)).
 
-$$ F^{\text{exc}}[\rho (\boldsymbol{r})] = F^{\text{hs}}[\rho (\boldsymbol{r})] + F^{\text{att}}[\rho (\boldsymbol{r})] $$
-where $F^{\text{hs}} $ is the hard-sphere repulsive interaction excess contribution and $F^{\text{tail}} $ is the tail interaction excess contribution. 
+## Contact
 
-The hard-sphere contribution, $F^{\text{hs}} $, represents the hard-sphere exclusion volume correlation and it can be described using different formulations of the fundamental measure theory (FMT) as **W**hite **B**ear version **II** (**WBII**) - [Hansen-Goos, H. & Roth, R. J., Phys. Condens. Matter 18, 8413–8425 (2006)](https://iopscience.iop.org/article/10.1088/0953-8984/18/37/002)
+Elvis do A. Soares — elvis@peq.coppe.ufrj.br
 
-The tail contribution, $F^\text{tail}$, can be described by the Random Phase Approximation as 
-$$ F^{\text{tail}}[\rho (\boldsymbol{r})] = \iint \rho (\boldsymbol{r})u (|\boldsymbol{r}-\boldsymbol{r}'|)\rho (\boldsymbol{r}') \text{d}\boldsymbol{r}\text{d}\boldsymbol{r}'$$
-where the pair potential $u(r)$ can be modeled as a double-Yukawa potential, a double-gaussian potential, a double-step potential. 
-
-The *equilibrium* is given by the functional derivative of the grand potential in the form 
-
-$$ \frac{\delta \Omega}{\delta \rho(\boldsymbol{r})} = k_B T \ln(\rho(\boldsymbol{r}) \Lambda^3) + \frac{\delta F^{\text{exc}}[\rho]}{\delta \rho(\boldsymbol{r})}  +V^{(\text{ext})}(\boldsymbol{r})-\mu = 0$$
-
-The *dynamics* is given by the DDFT equation in the form 
-
-$$\frac{\partial \rho}{\partial t} = \nabla \cdot \left[ D \rho(\boldsymbol{r}) \nabla \left(\frac{\delta \beta F[\rho]}{\delta \rho}\right) \right]$$
-
-
-<!-- # Cite PyDFTsalr
-
-If you use PyDFTsalr in your work, please consider to cite it using the following reference:
-
-Soares, Elvis do A, Amaro G Barreto, and Frederico W Tavares. 2023. “Classical Density Functional Theory Reveals Structural Information of H2 and CH4 Fluids Adsorbed in MOF-5.” [Fluid Phase Equilibria](https://doi.org/10.1016/j.fluid.2023.113887), July, 113887.   ArXiv: [2303.11384](https://arxiv.org/abs/2303.11384)
-
-Bibtex:
-
-    @article{Soares2023, 
-    author = {Soares, Elvis do A and Barreto, Amaro G and Tavares, Frederico W}, 
-    doi = {10.1016/j.fluid.2023.113887}, 
-    issn = {03783812}, 
-    journal = {Fluid Phase Equilibria}, 
-    keywords = {Adsorption,Density functional theory,Metal–organic framework,Structure factor}, 
-    month = {jul}, 
-    pages = {113887}, 
-    title = {{Classical density functional theory reveals structural information of H2 and CH4 fluids adsorbed in MOF-5}}, 
-    url = {https://linkinghub.elsevier.com/retrieve/pii/S037838122300167X}, 
-    year = {2023} 
-    }  -->
-
-
-# Contact
-Elvis Soares: elvis@peq.coppe.ufrj.br
-
-Programa de Engenharia Química - PEQ/COPPE
-
-Universidade Federal do Rio de Janeiro
+Programa de Engenharia Química, PEQ/COPPE, Universidade Federal do Rio de Janeiro

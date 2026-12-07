@@ -27,29 +27,49 @@ class dft3d():
     def Set_Diffusion(self,D=1.0):
         self.D = D
     
-    def Set_Geometry(self,Lgrid):
-        self.Lgrid = Lgrid
+    # Lgrid: box lengths of an orthorhombic cell.
+    # cell (optional): 3x3 matrix whose ROWS are the cell vectors a_1, a_2, a_3 (triclinic cell).
+    #   The grid index i_j runs along a_j: r = sum_j (i_j/N_j) a_j, and k = 2 pi H^{-1} m
+    #   (m = integer Miller indices). Lgrid is then ignored and set to |a_j|.
+    #   cell = diag(Lgrid) reproduces the orthorhombic case exactly.
+    def Set_Geometry(self,Lgrid,cell=None):
+        if cell is None:
+            cell = np.diag(np.asarray(Lgrid,dtype=float))
+        self.H = np.asarray(cell,dtype=float)
+        self.Lgrid = np.linalg.norm(self.H,axis=1)
+        self.orthorhombic = np.allclose(self.H,np.diag(np.diag(self.H)))
 
-        self.delta = Lgrid/self.Ncell
-        self.x = np.arange(0.0,self.Lgrid[0],self.delta[0])
-        self.y = np.arange(0.0,self.Lgrid[1],self.delta[1])
-        self.z = np.arange(0.0,self.Lgrid[2],self.delta[2])
-        self.X,self.Y,self.Z = meshgrid(self.x,self.y,self.z,indexing ='ij')
-        self.dV = self.delta[0]*self.delta[1]*self.delta[2]
-        self.Vol = self.Lgrid[0]*self.Lgrid[1]*self.Lgrid[2]
-
+        self.delta = self.Lgrid/self.Ncell
         self.Ngrid = np.array([self.Ncell[0],self.Ncell[1],self.Ncell[2]])
         self.Ngridtot = self.Ngrid[0]*self.Ngrid[1]*self.Ngrid[2]
 
-        kx = torch.fft.fftfreq(self.Ngrid[0], d=self.delta[0])*2*pi
-        ky = torch.fft.fftfreq(self.Ngrid[1], d=self.delta[1])*2*pi
-        kz = torch.fft.fftfreq(self.Ngrid[2], d=self.delta[2])*2*pi
-        self.kcut = torch.tensor([kx.max(),ky.max(),kz.max()])
+        # Cartesian coordinates of the grid points
+        s = [np.arange(n)/n for n in self.Ngrid]
+        S1,S2,S3 = meshgrid(s[0],s[1],s[2],indexing ='ij')
+        self.X = S1*self.H[0,0] + S2*self.H[1,0] + S3*self.H[2,0]
+        self.Y = S1*self.H[0,1] + S2*self.H[1,1] + S3*self.H[2,1]
+        self.Z = S1*self.H[0,2] + S2*self.H[1,2] + S3*self.H[2,2]
+        self.x, self.y, self.z = self.X[:,0,0], self.Y[0,:,0], self.Z[0,0,:]
+        del S1,S2,S3
+        self.Vol = abs(np.linalg.det(self.H))
+        self.dV = self.Vol/self.Ngridtot
 
-        self.Kx,self.Ky,self.Kz = torch.meshgrid(kx,ky,kz,indexing ='ij')
-        self.K = torch.stack((self.Kx,self.Ky,self.Kz)).to(device)
-        self.Knorm = torch.sqrt(self.Kx**2 + self.Ky**2 + self.Kz**2).cpu().numpy()
-        del kx, ky, kz
+        # Miller indices and wavevectors k = 2 pi H^{-1} m
+        m = [np.fft.fftfreq(n)*n for n in self.Ngrid]
+        M1,M2,M3 = meshgrid(m[0],m[1],m[2],indexing ='ij')
+        Hinv = np.linalg.inv(self.H)
+        Kx = 2*pi*(Hinv[0,0]*M1 + Hinv[0,1]*M2 + Hinv[0,2]*M3)
+        Ky = 2*pi*(Hinv[1,0]*M1 + Hinv[1,1]*M2 + Hinv[1,2]*M3)
+        Kz = 2*pi*(Hinv[2,0]*M1 + Hinv[2,1]*M2 + Hinv[2,2]*M3)
+        # fractional frequencies m_j/max(m_j): used by the Lanczos filter and the DDFT dealiasing
+        # (strain invariant; equal to k_j/kcut_j for an orthorhombic cell)
+        self.Mfrac = [M1/m[0].max(), M2/m[1].max(), M3/m[2].max()]
+        self.kcut = torch.tensor([2*pi*m[j].max()/self.Lgrid[j] for j in range(3)])
+
+        self.Kx,self.Ky,self.Kz = torch.tensor(Kx),torch.tensor(Ky),torch.tensor(Kz)
+        self.K = torch.stack((self.Kx,self.Ky,self.Kz)).to(torch.float32).to(device)
+        self.Knorm = np.sqrt(Kx**2 + Ky**2 + Kz**2)
+        del M1,M2,M3,Kx,Ky,Kz
 
         # creating arrays
         self.rho_hat = torch.zeros((self.Ngrid[0],self.Ngrid[1],self.Ngrid[2]),dtype=torch.complex64, device=device)
@@ -69,7 +89,7 @@ class dft3d():
         self.n1vec = torch.empty_like(self.n2vec, dtype=torch.float32, device=device)
 
         # Defining the weight functions
-        self.sigmaLancsoz = torch.tensor(sigmaLancsozFT(self.Kx.cpu().numpy(),self.Ky.cpu().numpy(),self.Kz.cpu().numpy(),self.kcut.cpu().numpy()),dtype=torch.complex64, device=device)
+        self.sigmaLancsoz = torch.tensor(sigmaLancsozFT(self.Mfrac[0],self.Mfrac[1],self.Mfrac[2],(1.0,1.0,1.0)),dtype=torch.complex64, device=device)
         self.w3_hat = torch.tensor(w3FT(self.Knorm,sigma=self.sigma),dtype=torch.complex64, device=device)*self.sigmaLancsoz
         self.w2_hat = torch.tensor(w2FT(self.Knorm,sigma=self.sigma),dtype=torch.complex64, device=device)*self.sigmaLancsoz
         self.w2vec_hat = self.K*(-1.0j*self.w3_hat)
@@ -477,6 +497,11 @@ class dft3d():
     # method: 'abc-fire' (default) or 'anderson' (same options as Calculate_Equilibrium)
     def Calculate_Canonical_Equilibrium(self,alpha0=0.25,dt=0.1,atol=1e-6,rtol=1e-5,max_iter=9999,method='abc-fire',logoutput=False,m=5,mix=0.02,warm_start=False,Nstall=1000):
 
+        # The Lagrange multiplier is recomputed from rho before it is used, but Update_System
+        # (via Calculate_Omega) reads self.mu first: give it a placeholder when only rhob was set.
+        if not hasattr(self,'mu'):
+            self.mu = 0.0
+
         if method == 'anderson':
             return self._Equilibrium_Anderson(True,alpha0,dt,atol,rtol,max_iter,m,mix,warm_start,Nstall,logoutput)
 
@@ -622,7 +647,8 @@ class dft3d():
         Loperator_k = torch.tensor(-self.D*self.Knorm**2,dtype=torch.float32,device=device)
         self.Tlinear_k = torch.exp(self.h*Loperator_k) 
         # Dealising matrix
-        dealias = ((torch.abs(self.K[0]) < self.kcut[0]*2.0/3.0 )*(torch.abs(self.K[1]) < self.kcut[1]*2.0/3.0 )*(torch.abs(self.K[2]) < self.kcut[2]*2.0/3.0 )).to(device)
+        Mf = [torch.tensor(np.abs(mf)) for mf in self.Mfrac] # |m_j|/max(m_j) = |k_j|/kcut_j for orthorhombic cells
+        dealias = ((Mf[0] < 2.0/3.0)*(Mf[1] < 2.0/3.0)*(Mf[2] < 2.0/3.0)).to(device)
         # Defining the time marching operators arrays
         self.Tnon_k = dealias*self.h*torch.where(self.Tlinear_k == 1.0,1.0,(self.Tlinear_k -1.0)/torch.log(self.Tlinear_k ))
 

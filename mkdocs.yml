@@ -1,0 +1,43 @@
+site_name: PyDFTsalr
+site_description: Classical DFT of SALR fluids and microphases in 3D periodic cells
+site_url: https://pydftsalr.readthedocs.io/
+repo_url: https://github.com/elvissoares/PyDFTsalr
+repo_name: elvissoares/PyDFTsalr
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+  palette:
+    - scheme: default
+      toggle: { icon: material/brightness-7, name: Dark mode }
+    - scheme: slate
+      toggle: { icon: material/brightness-4, name: Light mode }
+
+nav:
+  - Home: index.md
+  - Theory: theory.md
+  - User guide: user-guide.md
+  - Numerics: numerics.md
+  - API reference: api.md
+  - Examples:
+      - Overview: examples/README.md
+      - λ line and S(k): examples/01_lambda_line.ipynb
+      - Lamellar phase at fixed μ: examples/02_lamellar_grand_canonical.ipynb
+      - Elastic constants in two ensembles: examples/03_lamellar_elastic_constants.ipynb
+
+plugins:
+  - search
+  - mkdocs-jupyter:
+      execute: false          # notebooks are stored with their outputs
+      include_source: true    # download link for each notebook
+
+markdown_extensions:
+  - tables
+  - toc:
+      permalink: true
+  - admonition
+  - pymdownx.highlight
+  - pymdownx.superfences

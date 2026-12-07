@@ -55,11 +55,12 @@ def _YKFT(k, Z, sigma):
     return 4 * _PI * sigma**3 * torch.where(small, (1 + Z) / Z**2 * torch.ones_like(k), exact)
 
 
-def Omega_of_L(rho, L, sigma, Kyk, Zyk, kT, mu):
-    """Grand potential of the grid density `rho` in a box of lengths `L`.
+def Omega_of_H(rho, H, sigma, Kyk, Zyk, kT, mu):
+    """Grand potential of the grid density `rho` in a (triclinic) cell H.
 
-    rho : (Nx,Ny,Nz) tensor with the density values on the grid (held fixed)
-    L   : (3,) tensor with the box lengths (may require grad)
+    rho : (N1,N2,N3) tensor with the density values on the fractional grid (held fixed)
+    H   : (3,3) tensor whose ROWS are the cell vectors (may require grad);
+          same convention as dft3d.Set_Geometry(cell=H). k = 2 pi H^{-1} m.
     mu  : chemical potential (grand canonical) or the Lagrange multiplier of
           the canonical minimization (then Omega + mu*N = F at fixed N).
     """
@@ -67,10 +68,10 @@ def Omega_of_L(rho, L, sigma, Kyk, Zyk, kT, mu):
     device = rho.device
     N = rho.shape
     m = [torch.fft.fftfreq(n, dtype=dtype, device=device) * n for n in N]
-    kx = 2 * _PI * m[0][:, None, None] / L[0]
-    ky = 2 * _PI * m[1][None, :, None] / L[1]
-    kz = 2 * _PI * m[2][None, None, :]  / L[2]
-    kx, ky, kz = torch.broadcast_tensors(kx, ky, kz)
+    M = torch.stack(torch.broadcast_tensors(m[0][:, None, None], m[1][None, :, None], m[2][None, None, :]))
+    Hinv = torch.linalg.inv(H)
+    kvec = 2 * _PI * torch.einsum('ab,b...->a...', Hinv, M)
+    kx, ky, kz = kvec[0], kvec[1], kvec[2]
     k2 = kx**2 + ky**2 + kz**2
     knorm = torch.sqrt(torch.where(k2 > 0, k2, torch.ones_like(k2)))
     knorm = torch.where(k2 > 0, knorm, torch.zeros_like(knorm))
@@ -104,9 +105,32 @@ def Omega_of_L(rho, L, sigma, Kyk, Zyk, kT, mu):
 
     uint = torch.fft.ifftn(rho_hat * u).real
 
-    dV = L[0] * L[1] * L[2] / (N[0] * N[1] * N[2])
+    dV = torch.abs(torch.linalg.det(H)) / (N[0] * N[1] * N[2])
     f = kT * rho * (torch.log(rho + 1.0e-16) - 1.0) + kT * Phi + 0.5 * rho * uint - mu * rho
     return f.sum() * dV
+
+
+def Omega_of_L(rho, L, sigma, Kyk, Zyk, kT, mu):
+    """Grand potential of the grid density `rho` in an orthorhombic box of lengths `L` (3,)."""
+    return Omega_of_H(rho, torch.diag(L), sigma, Kyk, Zyk, kT, mu)
+
+
+def stress_tensor(rho, H, sigma, Kyk, Zyk, kT, mu, dtype=torch.float64):
+    """Returns the full (3,3) stress tensor and Omega for the grid density rho in cell H.
+
+    Under a homogeneous deformation F the cell vectors (rows of H) become H F^T, and
+        sigma_ab = (1/V) dOmega/dF_ab |_{F=1} = (1/V) sum_i (dOmega/dH_ia) H_ib
+    at fixed fractional-grid density (Hellmann-Feynman). sigma = -P*I in a fluid.
+    Valid at equilibrium (grand canonical with chemical potential mu, or
+    canonical with mu equal to the Lagrange multiplier).
+    """
+    rho = torch.as_tensor(rho).detach().to(dtype)
+    Ht = torch.tensor(np.asarray(H, dtype=float), dtype=dtype, device=rho.device, requires_grad=True)
+    Omega = Omega_of_H(rho, Ht, sigma, Kyk, Zyk, kT, float(mu))
+    (grad,) = torch.autograd.grad(Omega, Ht)
+    V = torch.abs(torch.linalg.det(Ht))
+    stress = (grad.T @ Ht / V).detach().cpu().numpy()
+    return stress, Omega.item()
 
 
 def stress_diagonal(rho, L, sigma, Kyk, Zyk, kT, mu, dtype=torch.float64):
